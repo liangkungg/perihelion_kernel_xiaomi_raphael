@@ -92,6 +92,30 @@
 #define GTP_GAME_CMD 0x0E
 #define GTP_EXIT_GAME_CMD 0x0F
 
+#ifdef CONFIG_TOUCHSCREEN_GOODIX_GTX8_GAMEMODE
+/*CUR, DEFAULT, MIN, MAX*/
+#define VALUE_TYPE_SIZE 6
+#define VALUE_GRIP_SIZE 9
+enum MODE_CMD {
+	SET_CUR_VALUE = 0,
+	GET_CUR_VALUE,
+	GET_DEF_VALUE,
+	GET_MIN_VALUE,
+	GET_MAX_VALUE,
+	GET_MODE_VALUE,
+	RESET_MODE,
+};
+
+enum  MODE_TYPE {
+	Touch_Game_Mode		= 0,
+	Touch_Tolerance		= 1,
+	Touch_UP_THRESHOLD	= 2,
+	Touch_Edge_Filter	= 3,
+	Touch_Panel_Orientation	= 4,
+	Touch_Mode_NUM		= 5,
+};
+#endif
+
 /**
  * struct goodix_module - external modules container
  *
@@ -241,7 +265,7 @@ enum tp_suspend_stat {
 /* coordinate package */
 struct goodix_ts_coords {
 	int id;
-	unsigned int x, y, w, area, overlapping_area;
+	unsigned int x, y, w, p, area, overlapping_area;
 };
 
 /* touch event data */
@@ -343,6 +367,8 @@ struct goodix_ts_device {
 	const struct goodix_ts_hw_ops *hw_ops;
 	struct goodix_ts_version chip_version;
 	struct device *dev;
+	unsigned int prev_x[GOODIX_MAX_TOUCH];
+        unsigned int prev_y[GOODIX_MAX_TOUCH];
 };
 
 /**
@@ -470,6 +496,9 @@ struct goodix_ts_core {
 	struct work_struct resume_work;
 	struct work_struct power_supply_work;
 	atomic_t suspend_stat;
+#ifdef CONFIG_TOUCHSCREEN_GOODIX_GTX8_GAMEMODE
+	int touch_mode[Touch_Mode_NUM][VALUE_TYPE_SIZE];
+#endif
 	int is_usb_exist;
 	int gesture_enabled;
 	int fod_ok;
@@ -772,7 +801,6 @@ int goodix_ts_fb_notifier_callback(struct notifier_block *self,
 extern void goodix_msg_printf(const char *fmt, ...);
 int goodix_gesture_enable(bool enable);
 
-int goodix_sync_ic_stat(struct goodix_ts_core *core_data);
 int goodix_check_gesture_stat(bool enable);
 
 int goodix_get_lockdowninfo(struct goodix_ts_core *ts_core);

@@ -28,10 +28,11 @@
 #include "goodix_cfg_bin.h"
 #include <linux/input/mt.h>
 #include <linux/input.h>
+#include <linux/cpumask.h>
 
 #define TS_DT_COMPATIBLE "goodix,gt9889"
 #define TS_DRIVER_NAME "goodix_i2c"
-#define I2C_MAX_TRANSFER_SIZE 256
+#define I2C_MAX_TRANSFER_SIZE 3
 #define TS_ADDR_LENGTH 2
 #define TS_DOZE_ENABLE_RETRY_TIMES 10
 #define TS_DOZE_DISABLE_RETRY_TIMES 10
@@ -47,8 +48,10 @@
 #define TS_REG_DOZE_STAT 0x3100
 #define TS_REG_ESD_TICK_R 0x3103
 
-#define CFG_XMAX_OFFSET (0x8052 - 0x8050)
-#define CFG_YMAX_OFFSET (0x8054 - 0x8050)
+//#define CFG_XMAX_OFFSET (0x8052 - 0x8050)
+//#define CFG_YMAX_OFFSET (0x8054 - 0x8050)
+#define CFG_XMAX_OFFSET					(0x8052 - 0x8050)
+#define CFG_YMAX_OFFSET					(0x8051 - 0x8051)
 
 #define REQUEST_HANDLED 0x00
 #define REQUEST_CONFIG 0x01
@@ -1403,8 +1406,7 @@ static int goodix_hw_init(struct goodix_ts_device *ts_dev)
 {
 	int r;
 
-	if (!ts_dev)
-		return -EINVAL;
+	BUG_ON(!ts_dev);
 	ts_info("goodix_hw_init");
 	/* goodix_hw_init may be called many times */
 	if (!ts_dev->normal_cfg) {

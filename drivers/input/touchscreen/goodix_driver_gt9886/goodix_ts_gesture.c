@@ -221,54 +221,30 @@ int goodix_gesture_enable(bool enable)
 	return 0;
 }
 
-static enum tp_suspend_stat
-goodix_target_suspend_stat(const struct goodix_ts_core *core_data)
-{
-	bool fod_or_aod = core_data->fod_status || core_data->aod_status;
-
-	if (core_data->double_wakeup && fod_or_aod)
-		return TP_GESTURE_DBCLK_FOD;
-	if (core_data->double_wakeup)
-		return TP_GESTURE_DBCLK;
-	if (fod_or_aod)
-		return TP_GESTURE_FOD;
-	return TP_SLEEP;
-}
-
 int goodix_sync_ic_stat(struct goodix_ts_core *core_data)
 {
-	enum tp_suspend_stat tp_stat, target_stat;
+	int tp_stat;
 	int ret = 0;
 
 	if (!core_data) {
 		ts_err("parameter illegal");
-		return -EINVAL;
 	}
 
 	mutex_lock(&core_data->work_stat);
 	tp_stat = atomic_read(&core_data->suspend_stat);
-	target_stat = goodix_target_suspend_stat(core_data);
-
-	if (tp_stat == TP_NO_SUSPEND || tp_stat == target_stat)
-		goto out;
-
-	if (tp_stat == TP_SLEEP) {
-		ts_info("sync IC suspend stat from SLEEP to %d", target_stat);
-
-		ret = goodix_wakeup_and_set_suspend_func(core_data);
-		if (ret < 0)
-			ts_err("set suspend function failed!!");
-	} else {
-		ts_info("sync IC suspend stat from %d to %d",
-			tp_stat, target_stat);
+	if (tp_stat == TP_GESTURE_DBCLK) {
+		ts_info("sync IC suspend stat from DBCLK to DBCLK_FOD");
 
 		ret = goodix_set_suspend_func(core_data);
 		if (ret < 0)
 			ts_err("set suspend function failed!!");
-		else
-			atomic_set(&core_data->suspend_stat, target_stat);
+	} else if (tp_stat == TP_SLEEP) {
+		ts_info("sync IC suspend stat from SLEEP to FOD");
+
+		ret = goodix_wakeup_and_set_suspend_func(core_data);
+		if (ret < 0)
+			ts_err("set suspend function failed!!");
 	}
-out:
 	mutex_unlock(&core_data->work_stat);
 
 	return ret;
@@ -276,8 +252,9 @@ out:
 
 int goodix_check_gesture_stat(bool enable)
 {
-	if (goodix_core_data)
+	if (enable) {
 		goodix_sync_ic_stat(goodix_core_data);
+	}
 	return 0;
 }
 
@@ -384,16 +361,16 @@ static int gsx_gesture_ist(struct goodix_ts_core *core_data,
 		goto re_send_ges_cmd;
 	}
 
+	if ((temp_data[0] & 0x08) != 0) {
+		FP_Event_Gesture = 1;
+		/*ts_debug("FP_Event_Gesture = %d", FP_Event_Gesture);*/
+	}
+
 	checksum = checksum_u8(temp_data, sizeof(temp_data));
 	if (checksum != 0) {
 		ts_err("Gesture data checksum error:0x%x", checksum);
 		ts_info("Gesture data %*ph", (int)sizeof(temp_data), temp_data);
 		goto re_send_ges_cmd;
-	}
-
-	if ((temp_data[0] & 0x08) != 0) {
-		FP_Event_Gesture = 1;
-		/*ts_debug("FP_Event_Gesture = %d", FP_Event_Gesture);*/
 	}
 
 	/*ts_debug("temp_data： %*ph", (int)sizeof(temp_data), temp_data);
@@ -450,7 +427,6 @@ static int gsx_gesture_ist(struct goodix_ts_core *core_data,
 		}
 
 		if ((FP_Event_Gesture == 1) && (temp_data[2] == 0xff)) {
-			FP_Event_Gesture = 0;
 			if (core_data->fod_pressed) {
 				ts_debug("Gesture report up");
 				input_mt_slot(core_data->input_dev, 0);
@@ -513,33 +489,39 @@ gesture_ist_exit:
 static int goodix_set_suspend_func(struct goodix_ts_core *core_data)
 {
 	struct goodix_ts_device *dev = core_data->ts_dev;
-	enum tp_suspend_stat target_stat = goodix_target_suspend_stat(core_data);
-	u8 state_data[3] = { GSX_GESTURE_CMD, 0x02, 0xF6 };
+	u8 state_data[3] = { 0 };
 	int ret;
 
-	switch (target_stat) {
-	case TP_GESTURE_DBCLK_FOD:
+	if (core_data->double_wakeup && core_data->fod_status) {
+		state_data[0] = GSX_GESTURE_CMD;
 		state_data[1] = 0x01;
 		state_data[2] = 0xF7;
+		ret = goodix_i2c_write(dev, GSX_REG_GESTURE, state_data, 3);
 		ts_info("Set IC double wakeup mode on,FOD mode on;");
-		break;
-	case TP_GESTURE_DBCLK:
+	} else if (core_data->double_wakeup && (!core_data->fod_status)) {
+		state_data[0] = GSX_GESTURE_CMD;
 		state_data[1] = 0x03;
 		state_data[2] = 0xF5;
+		ret = goodix_i2c_write(dev, GSX_REG_GESTURE, state_data, 3);
 		ts_info("Set IC double wakeup mode on,FOD mode off;");
-		break;
-	case TP_GESTURE_FOD:
+	} else if (!core_data->double_wakeup && core_data->fod_status) {
+		state_data[0] = GSX_GESTURE_CMD;
 		state_data[1] = 0x00;
 		state_data[2] = 0xF8;
+		ret = goodix_i2c_write(dev, GSX_REG_GESTURE, state_data, 3);
 		ts_info("Set IC double wakeup mode off,FOD mode on;");
-		break;
-	case TP_SLEEP:
-	default:
+	} else if (!core_data->double_wakeup && (!core_data->fod_status)) {
+		state_data[0] = GSX_GESTURE_CMD;
+		state_data[1] = 0x02;
+		state_data[2] = 0xF6;
+		ret = goodix_i2c_write(dev, GSX_REG_GESTURE, state_data, 3);
 		ts_info("Set IC double wakeup mode off,FOD mode off;");
-		break;
+	} else {
+		ret = -1;
+		ts_info("Get IC mode falied,core_data->double_wakeup=%d,core_data->fod_status=%d;",
+			core_data->double_wakeup, core_data->fod_status);
 	}
 
-	ret = goodix_i2c_write(dev, GSX_REG_GESTURE, state_data, 3);
 	return ret;
 }
 
@@ -587,9 +569,13 @@ static int goodix_wakeup_and_set_suspend_func(struct goodix_ts_core *core_data)
 		}
 	} while (r < 0 && ++retry < 3);
 
-	if (r >= 0)
-		atomic_set(&core_data->suspend_stat,
-			   goodix_target_suspend_stat(core_data));
+	if (core_data->double_wakeup && core_data->fod_status) {
+		atomic_set(&core_data->suspend_stat, TP_GESTURE_DBCLK_FOD);
+	} else if (core_data->double_wakeup) {
+		atomic_set(&core_data->suspend_stat, TP_GESTURE_DBCLK);
+	} else if (core_data->fod_status) {
+		atomic_set(&core_data->suspend_stat, TP_GESTURE_FOD);
+	}
 	ts_info("suspend_stat[%d]", atomic_read(&core_data->suspend_stat));
 
 	/*finish suspend*/
