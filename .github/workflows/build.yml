@@ -120,7 +120,7 @@ jobs:
             CC="ccache clang" LLVM=1 LLVM_IAS=1 \
             CROSS_COMPILE=aarch64-linux-gnu- \
             CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
-            Image.gz dtbo.img 2>&1 | tee "out/logs/${{ matrix.branch }}-${{ matrix.defconfig }}.log"
+            Image.gz dtbs dtbo.img 2>&1 | tee "out/logs/${{ matrix.branch }}-${{ matrix.defconfig }}.log"
           sha256sum "$OUT/arch/arm64/boot/Image.gz" "$OUT/arch/arm64/boot/dtbo.img" | tee -a out/logs/build-info.txt
           ccache -s | tee -a out/logs/build-info.txt
 
@@ -203,11 +203,24 @@ jobs:
 
           cp "$OUT/arch/arm64/boot/Image.gz" "$AK3/Image.gz"
           cp "$OUT/arch/arm64/boot/dtbo.img" "$AK3/dtbo.img"
+          cp "$OUT/arch/arm64/boot/dts/qcom/"*.dtb "$AK3/" 2>/dev/null || true
+          cp "$OUT/arch/arm64/boot/dts/qcom/"*.dtbo "$AK3/" 2>/dev/null || true
 
           mkdir -p out/zips
           (cd "$AK3" && zip -r9 "$GITHUB_WORKSPACE/out/zips/$ZIP_NAME" . -x "*.git*")
           sha256sum "out/zips/$ZIP_NAME" | tee -a out/logs/build-info.txt
           echo "zip_name=$ZIP_NAME" >> "$GITHUB_OUTPUT"
+
+      - name: Collect artifacts
+        run: |
+          mkdir -p artifacts
+          cp out/*/arch/arm64/boot/Image artifacts/ 2>/dev/null || true
+          cp out/*/arch/arm64/boot/dts/qcom/*.dtb artifacts/ 2>/dev/null || true
+          cp out/*/arch/arm64/boot/dts/qcom/*.dtbo artifacts/ 2>/dev/null || true
+          cp out/*/arch/arm64/boot/dts/qcom/dtbo.img artifacts/ 2>/dev/null || true
+          cp out/*/.config artifacts/config-raphael 2>/dev/null || true
+          cp out/*/include/config/kernel.release artifacts/ 2>/dev/null || true
+          ls -lh artifacts
 
       - name: Save ccache
         if: always()
@@ -216,7 +229,7 @@ jobs:
           path: ${{ env.CCACHE_DIR }}
           key: ccache-${{ runner.os }}-${{ env.TOOLCHAIN_NAME }}-${{ matrix.branch }}-${{ matrix.defconfig }}-${{ steps.cache_keys.outputs.config_hash }}-${{ github.run_number }}
 
-      - name: Upload flashable AnyKernel3 ZIP
+      - name: Upload flashable AnyKernel3 ZIP + artifacts
         if: success()
         uses: actions/upload-artifact@v4
         with:
@@ -224,4 +237,5 @@ jobs:
           path: |
             out/zips/*.zip
             out/logs/*
+            artifacts/*
           retention-days: 14
