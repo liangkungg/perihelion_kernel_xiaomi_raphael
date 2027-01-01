@@ -128,7 +128,7 @@ static DEVICE_ATTR(suspend_time, 0444,
 		NULL);
 
 /* Adrenoboost: 0=off (stock), 1=low, 2=medium, 3=high. */
-static unsigned int adrenoboost;
+static unsigned int adrenoboost = 3;
 
 static ssize_t adrenoboost_show(struct device *dev,
 		struct device_attribute *attr, char *buf)
