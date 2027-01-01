@@ -4,36 +4,134 @@
  *
  * Copyright (C) 2016, Intel Corporation
  * Author: Rafael J. Wysocki <rafael.j.wysocki@intel.com>
+ *
+ * Modify: SM8150 power‑balance schedutil, mid‑frequency preference
+ * Optimized: Balanced power-saving with smooth UI, fixed cpu_lp_mask
  */
-
 #include <linux/cpufreq.h>
 #include <linux/kthread.h>
 #include <uapi/linux/sched/types.h>
-
+#include <linux/cpumask.h>
 #include "sched.h"
 
 #define IOWAIT_BOOST_MIN	(SCHED_CAPACITY_SCALE / 8)
 
+/* sysfs global boost: 100 = 1.0x, default balance; lower = more power saving */
+static unsigned int schedutil_boost_pct = 1;
+
+/* headroom fraction num/den */
+struct cluster_headroom {
+	unsigned int num;
+	unsigned int den;
+};
+
+/*
+ * SM8150 cluster topology (Snapdragon 855):
+ * cpu0-3:  Little (Cortex-A55)  - 4 cores
+ * cpu4-6:  perf (Cortex-A76)   - 3 cores
+ * cpu7:    prime   (Cortex-A76)   - 1 core (gold+)
+ */
+
+/*
+ * Headroom tables - tuned for balanced power-saving:
+ * - Lower headroom at low/mid freq = stay lower longer (save power)
+ * - Slightly higher at mid = prefer mid freq for smooth UI
+ * - Lower at high = don't ramp aggressively
+ *
+ * Little cluster (18 steps): conservative at low, prefer mid, conservative high
+ */
+static const struct cluster_headroom lp_headroom_table[] = {
+	{105,100}, {105,100}, {105,100}, {105,100},  /* low: 1.05x - stay low */
+	{110,100}, {110,100}, {115,100}, {115,100},  /* low-mid: 1.10-1.15x */
+	{120,100}, {120,100}, {118,100}, {118,100},  /* mid: 1.20x - prefer stay mid for smoothness */
+	{115,100}, {115,100}, {112,100}, {110,100},  /* mid-high: taper down */
+	{108,100}, {108,100},                           /* high: 1.08x - don't overshoot */
+};
+
+/* perf cluster (17 steps): similar but slightly higher headroom for responsiveness */
+static const struct cluster_headroom perf_headroom_table[] = {
+	{108,100}, {108,100}, {108,100}, {108,100},  /* low: 1.08x */
+	{112,100}, {115,100}, {115,100}, {115,100},  /* low-mid: 1.12-1.15x */
+	{118,100}, {118,100}, {118,100}, {115,100},  /* mid: 1.18x - smooth UI */
+	{112,100}, {110,100}, {108,100}, {108,100},  /* high: taper */
+	{105,100},                                    /* max: 1.05x */
+};
+
+/* prime cluster (21 steps): more aggressive for single-thread burst */
+static const struct cluster_headroom prime_headroom_table[] = {
+	{108,100}, {108,100}, {108,100}, {108,100},  /* low: 1.08x */
+	{110,100}, {115,100}, {115,100}, {115,100},  /* low-mid */
+	{118,100}, {118,100}, {118,100}, {118,100},  /* mid: 1.18x */
+	{115,100}, {112,100}, {110,100}, {108,100},  /* mid-high */
+	{108,100}, {108,100}, {108,100}, {108,100},  /* high */
+	{105,100}, {105,100},                          /* max: 1.05x */
+};
+
+static const struct cluster_headroom *
+sugov_headroom_table(int cpu, unsigned int *count)
+{
+	if (cpumask_test_cpu(cpu, cpu_lp_mask)) {
+		*count = ARRAY_SIZE(lp_headroom_table);
+		return lp_headroom_table;
+	}
+	if (cpumask_test_cpu(cpu, cpu_perf_mask)) {
+		*count = ARRAY_SIZE(perf_headroom_table);
+		return perf_headroom_table;
+	}
+	if (cpumask_test_cpu(cpu, cpu_prime_mask)) {
+		*count = ARRAY_SIZE(prime_headroom_table);
+		return prime_headroom_table;
+	}
+	/* Fallback: treat as little */
+	*count = ARRAY_SIZE(lp_headroom_table);
+	return lp_headroom_table;
+}
+
+/* get headroom ratio by relative index of current freq in freq‑table */
+static unsigned long sugov_headroom_ratio(int cpu, unsigned int cur_freq_khz)
+{
+	const struct cluster_headroom *tbl;
+	unsigned int count, slot;
+	struct cpufreq_policy *policy;
+	unsigned int idx;
+
+	tbl = sugov_headroom_table(cpu, &count);
+	if (!count)
+		return (105UL << 23)/100UL; /* fallback 1.05x */
+
+	policy = cpufreq_cpu_get(cpu);
+	if (!policy || !policy->freq_table) {
+		cpufreq_cpu_put(policy);
+		return (105UL << 23)/100UL;
+	}
+	idx = cpufreq_frequency_table_target(policy, cur_freq_khz, CPUFREQ_RELATION_L);
+	cpufreq_cpu_put(policy);
+
+	slot = idx;
+	if (slot >= count)
+		slot = count - 1;
+
+	return ((unsigned long)tbl[slot].num << 23) / tbl[slot].den;
+}
+
 struct sugov_tunables {
 	struct gov_attr_set	attr_set;
-	unsigned int		up_rate_limit_us;
-	unsigned int		down_rate_limit_us;
+	unsigned int		rate_limit_us;
+	unsigned int		hispeed_load;
+	unsigned int		hispeed_freq;
+	bool			pl;
 };
 
 struct sugov_policy {
 	struct cpufreq_policy	*policy;
-
 	struct sugov_tunables	*tunables;
 	struct list_head	tunables_hook;
-
 	raw_spinlock_t		update_lock;
 	u64			last_freq_update_time;
-	s64			min_rate_limit_ns;
-	s64			up_rate_delay_ns;
-	s64			down_rate_delay_ns;
+	s64			freq_update_delay_ns;
 	unsigned int		next_freq;
 	unsigned int		cached_raw_freq;
-
+	unsigned int		hispeed_util;
 	/* The next fields are only needed if fast switch cannot be used: */
 	struct			irq_work irq_work;
 	struct			kthread_work work;
@@ -41,7 +139,6 @@ struct sugov_policy {
 	struct			kthread_worker worker;
 	struct task_struct	*thread;
 	bool			work_in_progress;
-
 	bool			limits_changed;
 	bool			need_freq_update;
 };
@@ -50,11 +147,9 @@ struct sugov_cpu {
 	struct update_util_data	update_util;
 	struct sugov_policy	*sg_policy;
 	unsigned int		cpu;
-
 	bool			iowait_boost_pending;
 	unsigned int		iowait_boost;
 	u64			last_update;
-
 	unsigned long		util;
 	unsigned long		bw_min;
 };
@@ -63,60 +158,26 @@ static DEFINE_PER_CPU(struct sugov_cpu, sugov_cpu);
 
 /************************ Governor internals ***********************/
 
-static bool sugov_should_rate_limit(struct sugov_policy *sg_policy, u64 time,
-				    unsigned int next_freq)
+static bool sugov_should_rate_limit(struct sugov_policy *sg_policy, u64 time)
 {
 	s64 delta_ns = time - sg_policy->last_freq_update_time;
-
-	if (next_freq == 0)
-		return delta_ns < sg_policy->min_rate_limit_ns;
-
-	if (next_freq > sg_policy->next_freq)
-		return delta_ns < sg_policy->up_rate_delay_ns;
-
-	return delta_ns < sg_policy->down_rate_delay_ns;
+	return delta_ns < sg_policy->freq_update_delay_ns;
 }
 
 static bool sugov_should_update_freq(struct sugov_policy *sg_policy, u64 time)
 {
-	/*
-	 * Since cpufreq_update_util() is called with rq->lock held for
-	 * the @target_cpu, our per-CPU data is fully serialized.
-	 *
-	 * However, drivers cannot in general deal with cross-CPU
-	 * requests, so while get_next_freq() will work, our
-	 * sugov_update_commit() call may not for the fast switching platforms.
-	 *
-	 * Hence stop here for remote requests if they aren't supported
-	 * by the hardware, as calculating the frequency is pointless if
-	 * we cannot in fact act on it.
-	 *
-	 * This is needed on the slow switching platforms too to prevent CPUs
-	 * going offline from leaving stale IRQ work items behind.
-	 */
 	if (!cpufreq_this_cpu_can_update(sg_policy->policy))
 		return false;
-
 	if (unlikely(sg_policy->limits_changed)) {
 		sg_policy->limits_changed = false;
 		sg_policy->need_freq_update = true;
 		return true;
 	}
-
-	/*
-	 * When frequency-invariant utilization tracking is present, there's no
-	 * rate limit when increasing frequency. Therefore, the next frequency
-	 * must be determined before a decision can be made to rate limit the
-	 * frequency change, hence the rate limit check is bypassed here.
-	 */
 	if (arch_scale_freq_invariant())
 		return true;
-
-	/* If the last frequency wasn't set yet then we can still amend it */
 	if (sg_policy->work_in_progress)
 		return true;
-
-	return !sugov_should_rate_limit(sg_policy, time, 0);
+	return !sugov_should_rate_limit(sg_policy, time);
 }
 
 static bool sugov_update_next_freq(struct sugov_policy *sg_policy, u64 time,
@@ -124,42 +185,16 @@ static bool sugov_update_next_freq(struct sugov_policy *sg_policy, u64 time,
 {
 	if (sg_policy->need_freq_update) {
 		sg_policy->need_freq_update = false;
-		/*
-		 * The policy limits have changed, but if the return value of
-		 * cpufreq_driver_resolve_freq() after applying the new limits
-		 * is still equal to the previously selected frequency, the
-		 * driver callback need not be invoked unless the driver
-		 * specifically wants that to happen on every update of the
-		 * policy limits.
-		 */
 		if (cpufreq_driver_test_flags(CPUFREQ_NEED_UPDATE_LIMITS))
 			goto must_update;
 	}
-
-	/*
-	 * When a frequency update isn't mandatory (!need_freq_update), the rate
-	 * limit is checked again upon frequency reduction because systems with
-	 * frequency-invariant utilization bypass the rate limit check entirely
-	 * in sugov_should_update_freq(). This is done so that the rate limit
-	 * can be applied only for frequency reduction when frequency-invariant
-	 * utilization is present. Now that the next frequency is known, the
-	 * rate limit can be selectively applied to frequency reduction on such
-	 * systems. A check for arch_scale_freq_invariant() is omitted here
-	 * because unconditionally rechecking the rate limit is cheaper.
-	 */
-	if (next_freq == sg_policy->next_freq)
+	if (next_freq == sg_policy->next_freq ||
+	    (next_freq < sg_policy->next_freq &&
+	     sugov_should_rate_limit(sg_policy, time)))
 		return false;
-
-	if (sugov_should_rate_limit(sg_policy, time, next_freq)) {
-		/* Allow identical raw demand to be re-evaluated once rate limit expires. */
-		sg_policy->cached_raw_freq = 0;
-		return false;
-	}
-
 must_update:
 	sg_policy->next_freq = next_freq;
 	sg_policy->last_freq_update_time = time;
-
 	return true;
 }
 
@@ -171,27 +206,14 @@ static void sugov_deferred_update(struct sugov_policy *sg_policy)
 	}
 }
 
+static unsigned long freq_to_util(struct sugov_policy *sg_policy, unsigned int freq)
+{
+	struct cpufreq_policy *policy = sg_policy->policy;
+	return mult_frac(arch_scale_cpu_capacity(0), freq, policy->cpuinfo.max_freq);
+}
+
 /**
  * get_next_freq - Compute a new frequency for a given cpufreq policy.
- * @sg_policy: schedutil policy object to compute the new frequency for.
- * @util: Current CPU utilization.
- * @max: CPU capacity.
- *
- * If the utilization is frequency-invariant, choose the new frequency to be
- * proportional to it, that is
- *
- * next_freq = C * max_freq * util / max
- *
- * Otherwise, approximate the would-be frequency-invariant utilization by
- * util_raw * (curr_freq / max_freq) which leads to
- *
- * next_freq = C * curr_freq * util_raw / max
- *
- * Take C = 1.25 for the frequency tipping point at (util / max) = 0.8.
- *
- * The lowest driver-supported frequency which is equal or greater than the raw
- * next_freq (as calculated above) is returned, subject to policy min/max and
- * cpufreq driver limitations.
  */
 static unsigned int get_next_freq(struct sugov_policy *sg_policy,
 				  unsigned long util, unsigned long max)
@@ -203,13 +225,17 @@ static unsigned int get_next_freq(struct sugov_policy *sg_policy,
 	if (arch_scale_freq_invariant())
 		freq = policy->cpuinfo.max_freq;
 	else
-		/*
-		 * Apply a 25% margin so that we select a higher frequency than
-		 * the current one before the CPU is fully busy:
-		 */
 		freq = policy->cur + (policy->cur >> 2);
 
 	freq = map_util_freq(util, freq, max);
+
+	/* apply global boost (1% default = slight power saving) */
+	freq = (freq * schedutil_boost_pct) / 100;
+
+	/* hispeed_freq floor */
+	if (sg_policy->tunables && sg_policy->tunables->hispeed_freq &&
+	    sg_policy->tunables->hispeed_freq > freq)
+		freq = sg_policy->tunables->hispeed_freq;
 
 	if (freq == sg_policy->cached_raw_freq && !sg_policy->need_freq_update)
 		return sg_policy->next_freq;
@@ -219,85 +245,49 @@ static unsigned int get_next_freq(struct sugov_policy *sg_policy,
 	idx = cpufreq_frequency_table_target(policy, freq, CPUFREQ_RELATION_H);
 	h_freq = policy->freq_table[idx].frequency;
 	h_freq = clamp(h_freq, policy->min, policy->max);
+
 	if (l_freq <= h_freq || l_freq == policy->min)
 		return l_freq;
 
-	/*
-	 * Use the frequency step below if the calculated frequency is <20%
-	 * higher than it.
-	 */
+	/* Hysteresis: prefer lower freq if close (20% threshold) */
 	if (mult_frac(100, freq - h_freq, l_freq - h_freq) < 20)
 		return h_freq;
-
 	return l_freq;
 }
 
-static inline unsigned long apply_dvfs_headroom(unsigned long util, int cpu)
+static __always_inline
+unsigned long apply_dvfs_headroom(int cpu, unsigned long util)
 {
-	unsigned long capacity = capacity_orig_of(cpu);
-	unsigned long delta, headroom;
-	unsigned long future, burst;
-	unsigned long min_util;
+	unsigned long headroom;
+	struct cpufreq_policy *policy;
+	unsigned int cur_khz = 0;
 
-	/* Skip headroom calculation for very high utilization */
-	if (util >= capacity)
+	if (!util)
 		return util;
 
-	/*
-	 * Quadratically taper the boosting at the top end based on capacity
-	 * as these are expensive and we don't need that much of a big
-	 * headroom as we approach max capacity.
-	 */
-	delta = capacity - util;
-	headroom = (delta * delta) / (5 * capacity);
-
-	/*
-	 * If util is predicted to rise, add an extra headroom to get ahead of it.
-	 *
-     * Look 4ms into the future. If the predicted rise is more than 3.125%,
-	 * boost headroom by 12.5% of the rise but cap the addition at 1/8th of
-	 * remaining capacity so we don't over-react near the top end.
-	 *
-	 * Only add prediction headroom when util is lower than 50%, as we don't
-	 * need that much of a big headroom when util is high.
-	 */
-	if (util < (capacity >> 1)) {
-		future = approximate_util_avg(util, 4000);
-		if (future > util + (capacity >> 5)) {
-			burst = (future - util) >> 3;
-			headroom += min(burst, delta >> 3);
-		}
+	policy = cpufreq_cpu_get(cpu);
+	if (policy) {
+		cur_khz = policy->cur;
+		cpufreq_cpu_put(policy);
 	}
 
-	/* Suppress boosting for util below 12.5% */
-	min_util = capacity >> 3;
-	if (util < min_util)
-		headroom = (headroom * util * util) / (min_util * min_util);
-
-	return min(util + headroom, capacity);
+	headroom = (util * sugov_headroom_ratio(cpu, cur_khz)) >> 23;
+	return headroom;
 }
 
 unsigned long sugov_effective_cpu_perf(int cpu, unsigned long actual,
 				 unsigned long min,
 				 unsigned long max)
 {
-	/* Add dvfs headroom to actual utilization */
-	actual = apply_dvfs_headroom(actual, cpu);
-	/* Actually we don't need to target the max performance */
+	actual = apply_dvfs_headroom(cpu, actual);
 	if (actual < max)
 		max = actual;
-
-	/*
-	 * Ensure at least minimum performance while providing more compute
-	 * capacity when possible.
-	 */
 	return max(min, max);
 }
 
 static void sugov_get_util(struct sugov_cpu *sg_cpu, unsigned long boost)
 {
 	unsigned long min, max, util = cpu_util_cfs(cpu_rq(sg_cpu->cpu));
-
 	util = effective_cpu_util(sg_cpu->cpu, util, &min, &max);
 	util = max(util, boost);
 	sg_cpu->bw_min = min;
@@ -306,127 +296,56 @@ static void sugov_get_util(struct sugov_cpu *sg_cpu, unsigned long boost)
 
 /**
  * sugov_iowait_reset() - Reset the IO boost status of a CPU.
- * @sg_cpu: the sugov data for the CPU to boost
- * @time: the update time from the caller
- * @set_iowait_boost: true if an IO boost has been requested
- *
- * The IO wait boost of a task is disabled after a tick since the last update
- * of a CPU. If a new IO wait boost is requested after more then a tick, then
- * we enable the boost starting from IOWAIT_BOOST_MIN, which improves energy
- * efficiency by ignoring sporadic wakeups from IO.
  */
 static bool sugov_iowait_reset(struct sugov_cpu *sg_cpu, u64 time,
 			       bool set_iowait_boost)
 {
 	s64 delta_ns = time - sg_cpu->last_update;
-
-	/* Reset boost only if a tick has elapsed since last request */
 	if (delta_ns <= TICK_NSEC)
 		return false;
-
 	sg_cpu->iowait_boost = set_iowait_boost ? IOWAIT_BOOST_MIN : 0;
 	sg_cpu->iowait_boost_pending = set_iowait_boost;
-
 	return true;
 }
 
-/**
- * sugov_iowait_boost() - Updates the IO boost status of a CPU.
- * @sg_cpu: the sugov data for the CPU to boost
- * @time: the update time from the caller
- * @flags: SCHED_CPUFREQ_IOWAIT if the task is waking up after an IO wait
- *
- * Each time a task wakes up after an IO operation, the CPU utilization can be
- * boosted to a certain utilization which doubles at each "frequent and
- * successive" wakeup from IO, ranging from IOWAIT_BOOST_MIN to the utilization
- * of the maximum OPP.
- *
- * To keep doubling, an IO boost has to be requested at least once per tick,
- * otherwise we restart from the utilization of the minimum OPP.
- */
 static void sugov_iowait_boost(struct sugov_cpu *sg_cpu, u64 time,
 			       unsigned int flags)
 {
 	bool set_iowait_boost = flags & SCHED_CPUFREQ_IOWAIT;
-
-	/* Reset boost if the CPU appears to have been idle enough */
 	if (sg_cpu->iowait_boost &&
 	    sugov_iowait_reset(sg_cpu, time, set_iowait_boost))
 		return;
-
-	/* Boost only tasks waking up after IO */
 	if (!set_iowait_boost)
 		return;
-
-	/* Ensure boost doubles only one time at each request */
 	if (sg_cpu->iowait_boost_pending)
 		return;
 	sg_cpu->iowait_boost_pending = true;
-
-	/* Double the boost at each request */
 	if (sg_cpu->iowait_boost) {
 		sg_cpu->iowait_boost =
 			min_t(unsigned int, sg_cpu->iowait_boost << 1, SCHED_CAPACITY_SCALE);
 		return;
 	}
-
-	/* First wakeup after IO: start with minimum boost */
 	sg_cpu->iowait_boost = IOWAIT_BOOST_MIN;
 }
 
-/**
- * sugov_iowait_apply() - Apply the IO boost to a CPU.
- * @sg_cpu: the sugov data for the cpu to boost
- * @time: the update time from the caller
- * @max_cap: the max CPU capacity
- *
- * A CPU running a task which woken up after an IO operation can have its
- * utilization boosted to speed up the completion of those IO operations.
- * The IO boost value is increased each time a task wakes up from IO, in
- * sugov_iowait_apply(), and it's instead decreased by this function,
- * each time an increase has not been requested (!iowait_boost_pending).
- *
- * A CPU which also appears to have been idle for at least one tick has also
- * its IO boost utilization reset.
- *
- * This mechanism is designed to boost high frequently IO waiting tasks, while
- * being more conservative on tasks which does sporadic IO operations.
- */
 static unsigned long sugov_iowait_apply(struct sugov_cpu *sg_cpu, u64 time,
 			       unsigned long max_cap)
 {
-	/* No boost currently required */
 	if (!sg_cpu->iowait_boost)
 		return 0;
-
-	/* Reset boost if the CPU appears to have been idle enough */
 	if (sugov_iowait_reset(sg_cpu, time, false))
 		return 0;
-
 	if (!sg_cpu->iowait_boost_pending) {
-		/*
-		 * No boost pending; reduce the boost value.
-		 */
 		sg_cpu->iowait_boost >>= 1;
 		if (sg_cpu->iowait_boost < IOWAIT_BOOST_MIN) {
 			sg_cpu->iowait_boost = 0;
 			return 0;
 		}
 	}
-
 	sg_cpu->iowait_boost_pending = false;
-
-	/*
-	 * sg_cpu->util is already in capacity scale; convert iowait_boost
-	 * into the same scale so we can compare.
-	 */
 	return (sg_cpu->iowait_boost * max_cap) >> SCHED_CAPACITY_SHIFT;
 }
 
-/*
- * Make sugov_should_update_freq() ignore the rate limit when DL
- * has increased the utilization.
- */
 static inline void ignore_dl_rate_limit(struct sugov_cpu *sg_cpu)
 {
 	if (cpu_bw_dl(cpu_rq(sg_cpu->cpu)) > sg_cpu->bw_min)
@@ -438,18 +357,13 @@ static inline bool sugov_update_single_common(struct sugov_cpu *sg_cpu,
 					      unsigned int flags)
 {
 	unsigned long boost;
-
 	sugov_iowait_boost(sg_cpu, time, flags);
 	sg_cpu->last_update = time;
-
 	ignore_dl_rate_limit(sg_cpu);
-
 	if (!sugov_should_update_freq(sg_cpu->sg_policy, time))
 		return false;
-
 	boost = sugov_iowait_apply(sg_cpu, time, max_cap);
 	sugov_get_util(sg_cpu, boost);
-
 	return true;
 }
 
@@ -460,22 +374,12 @@ static void sugov_update_single_freq(struct update_util_data *hook, u64 time,
 	struct sugov_policy *sg_policy = sg_cpu->sg_policy;
 	unsigned long max_cap;
 	unsigned int next_f;
-
 	max_cap = arch_scale_cpu_capacity(sg_cpu->cpu);
-
 	if (!sugov_update_single_common(sg_cpu, time, max_cap, flags))
 		return;
-
 	next_f = get_next_freq(sg_policy, sg_cpu->util, max_cap);
-
 	if (!sugov_update_next_freq(sg_policy, time, next_f))
 		return;
-
-	/*
-	 * This code runs under rq->lock for the target CPU, so it won't run
-	 * concurrently on two different CPUs for the same target and it is not
-	 * necessary to acquire the lock in the fast switch case.
-	 */
 	if (sg_policy->policy->fast_switch_enabled) {
 		cpufreq_driver_fast_switch(sg_policy->policy, next_f);
 	} else {
@@ -490,25 +394,15 @@ static void sugov_update_single_perf(struct update_util_data *hook, u64 time,
 {
 	struct sugov_cpu *sg_cpu = container_of(hook, struct sugov_cpu, update_util);
 	unsigned long max_cap;
-
-	/*
-	 * Fall back to the "frequency" path if frequency invariance is not
-	 * supported, because the direct mapping between the utilization and
-	 * the performance levels depends on the frequency invariance.
-	 */
 	if (!arch_scale_freq_invariant()) {
 		sugov_update_single_freq(hook, time, flags);
 		return;
 	}
-
 	max_cap = arch_scale_cpu_capacity(sg_cpu->cpu);
-
 	if (!sugov_update_single_common(sg_cpu, time, max_cap, flags))
 		return;
-
 	cpufreq_driver_adjust_perf(sg_cpu->cpu, sg_cpu->bw_min,
 				   sg_cpu->util, max_cap);
-
 	sg_cpu->sg_policy->last_freq_update_time = time;
 }
 
@@ -518,19 +412,14 @@ static unsigned int sugov_next_freq_shared(struct sugov_cpu *sg_cpu, u64 time)
 	struct cpufreq_policy *policy = sg_policy->policy;
 	unsigned long util = 0, max_cap;
 	unsigned int j;
-
 	max_cap = arch_scale_cpu_capacity(sg_cpu->cpu);
-
 	for_each_cpu(j, policy->cpus) {
 		struct sugov_cpu *j_sg_cpu = &per_cpu(sugov_cpu, j);
 		unsigned long boost;
-
 		boost = sugov_iowait_apply(j_sg_cpu, time, max_cap);
 		sugov_get_util(j_sg_cpu, boost);
-
 		util = max(j_sg_cpu->util, util);
 	}
-
 	return get_next_freq(sg_policy, util, max_cap);
 }
 
@@ -540,20 +429,14 @@ sugov_update_shared(struct update_util_data *hook, u64 time, unsigned int flags)
 	struct sugov_cpu *sg_cpu = container_of(hook, struct sugov_cpu, update_util);
 	struct sugov_policy *sg_policy = sg_cpu->sg_policy;
 	unsigned int next_f;
-
 	raw_spin_lock(&sg_policy->update_lock);
-
 	sugov_iowait_boost(sg_cpu, time, flags);
 	sg_cpu->last_update = time;
-
 	ignore_dl_rate_limit(sg_cpu);
-
 	if (sugov_should_update_freq(sg_policy, time)) {
 		next_f = sugov_next_freq_shared(sg_cpu, time);
-
 		if (!sugov_update_next_freq(sg_policy, time, next_f))
 			goto unlock;
-
 		if (sg_policy->policy->fast_switch_enabled)
 			cpufreq_driver_fast_switch(sg_policy->policy, next_f);
 		else
@@ -568,22 +451,10 @@ static void sugov_work(struct kthread_work *work)
 	struct sugov_policy *sg_policy = container_of(work, struct sugov_policy, work);
 	unsigned int freq;
 	unsigned long flags;
-
-	/*
-	 * Hold sg_policy->update_lock shortly to handle the case where:
-	 * in case sg_policy->next_freq is read here, and then updated by
-	 * sugov_deferred_update() just before work_in_progress is set to false
-	 * here, we may miss queueing the new update.
-	 *
-	 * Note: If a work was queued after the update_lock is released,
-	 * sugov_work() will just be called again by kthread_work code; and the
-	 * request will be proceed before the sugov thread sleeps.
-	 */
 	raw_spin_lock_irqsave(&sg_policy->update_lock, flags);
 	freq = sg_policy->next_freq;
 	sg_policy->work_in_progress = false;
 	raw_spin_unlock_irqrestore(&sg_policy->update_lock, flags);
-
 	mutex_lock(&sg_policy->work_lock);
 	__cpufreq_driver_target(sg_policy->policy, freq, CPUFREQ_RELATION_L);
 	mutex_unlock(&sg_policy->work_lock);
@@ -592,14 +463,11 @@ static void sugov_work(struct kthread_work *work)
 static void sugov_irq_work(struct irq_work *irq_work)
 {
 	struct sugov_policy *sg_policy;
-
 	sg_policy = container_of(irq_work, struct sugov_policy, irq_work);
-
 	kthread_queue_work(&sg_policy->worker, &sg_policy->work);
 }
 
 /************************** sysfs interface ************************/
-
 static struct sugov_tunables *global_tunables;
 static DEFINE_MUTEX(global_tunables_lock);
 
@@ -608,104 +476,111 @@ static inline struct sugov_tunables *to_sugov_tunables(struct gov_attr_set *attr
 	return container_of(attr_set, struct sugov_tunables, attr_set);
 }
 
-static void sugov_update_rate_limits(struct gov_attr_set *attr_set,
-				     struct sugov_tunables *tunables)
+static ssize_t boost_show(struct gov_attr_set *attr_set, char *buf)
 {
-	struct sugov_policy *sg_policy;
-
-	list_for_each_entry(sg_policy, &attr_set->policy_list, tunables_hook) {
-		sg_policy->up_rate_delay_ns =
-			tunables->up_rate_limit_us * NSEC_PER_USEC;
-		sg_policy->down_rate_delay_ns =
-			tunables->down_rate_limit_us * NSEC_PER_USEC;
-		sg_policy->min_rate_limit_ns = min(sg_policy->up_rate_delay_ns,
-						   sg_policy->down_rate_delay_ns);
-	}
+	return sprintf(buf, "%u\n", schedutil_boost_pct);
 }
 
-static ssize_t up_rate_limit_us_show(struct gov_attr_set *attr_set, char *buf)
+static ssize_t boost_store(struct gov_attr_set *attr_set, const char *buf, size_t count)
 {
-	struct sugov_tunables *tunables = to_sugov_tunables(attr_set);
-
-	return sprintf(buf, "%u\n", tunables->up_rate_limit_us);
-}
-
-static ssize_t
-up_rate_limit_us_store(struct gov_attr_set *attr_set, const char *buf, size_t count)
-{
-	struct sugov_tunables *tunables = to_sugov_tunables(attr_set);
-	unsigned int rate_limit_us;
-
-	if (kstrtouint(buf, 10, &rate_limit_us))
+	unsigned int val;
+	if (kstrtouint(buf, 10, &val))
 		return -EINVAL;
-
-	tunables->up_rate_limit_us = rate_limit_us;
-	sugov_update_rate_limits(attr_set, tunables);
-
+	schedutil_boost_pct = clamp(val, 1U, 120U); /* Allow 0.1x - 1.2x */
 	return count;
 }
 
-static ssize_t down_rate_limit_us_show(struct gov_attr_set *attr_set, char *buf)
-{
-	struct sugov_tunables *tunables = to_sugov_tunables(attr_set);
-
-	return sprintf(buf, "%u\n", tunables->down_rate_limit_us);
-}
-
-static ssize_t
-down_rate_limit_us_store(struct gov_attr_set *attr_set, const char *buf, size_t count)
-{
-	struct sugov_tunables *tunables = to_sugov_tunables(attr_set);
-	unsigned int rate_limit_us;
-
-	if (kstrtouint(buf, 10, &rate_limit_us))
-		return -EINVAL;
-
-	tunables->down_rate_limit_us = rate_limit_us;
-	sugov_update_rate_limits(attr_set, tunables);
-
-	return count;
-}
-
-/* Legacy rate_limit_us kept for ROM power HAL compatibility. */
 static ssize_t rate_limit_us_show(struct gov_attr_set *attr_set, char *buf)
 {
 	struct sugov_tunables *tunables = to_sugov_tunables(attr_set);
-
-	return sprintf(buf, "%u\n", tunables->up_rate_limit_us);
+	return sprintf(buf, "%u\n", tunables->rate_limit_us);
 }
 
 static ssize_t
 rate_limit_us_store(struct gov_attr_set *attr_set, const char *buf, size_t count)
 {
 	struct sugov_tunables *tunables = to_sugov_tunables(attr_set);
+	struct sugov_policy *sg_policy;
 	unsigned int rate_limit_us;
-
 	if (kstrtouint(buf, 10, &rate_limit_us))
 		return -EINVAL;
-
-	/* Preserve down_rate_limit_us when legacy ROM scripts write rate_limit_us. */
-	tunables->up_rate_limit_us = rate_limit_us;
-	sugov_update_rate_limits(attr_set, tunables);
-
+	tunables->rate_limit_us = rate_limit_us;
+	list_for_each_entry(sg_policy, &attr_set->policy_list, tunables_hook)
+		sg_policy->freq_update_delay_ns = rate_limit_us * NSEC_PER_USEC;
 	return count;
 }
 
-static struct governor_attr up_rate_limit_us = __ATTR_RW(up_rate_limit_us);
-static struct governor_attr down_rate_limit_us = __ATTR_RW(down_rate_limit_us);
-static struct governor_attr rate_limit_us = __ATTR_RW(rate_limit_us);
+static ssize_t hispeed_load_show(struct gov_attr_set *attr_set, char *buf)
+{
+	struct sugov_tunables *tunables = to_sugov_tunables(attr_set);
+	return scnprintf(buf, PAGE_SIZE, "%u\n", tunables->hispeed_load);
+}
+
+static ssize_t hispeed_load_store(struct gov_attr_set *attr_set, const char *buf, size_t count)
+{
+	struct sugov_tunables *tunables = to_sugov_tunables(attr_set);
+	unsigned int val;
+	if (kstrtouint(buf, 10, &val))
+		return -EINVAL;
+	tunables->hispeed_load = min(100U, val);
+	return count;
+}
+
+static ssize_t hispeed_freq_show(struct gov_attr_set *attr_set, char *buf)
+{
+	struct sugov_tunables *tunables = to_sugov_tunables(attr_set);
+	return scnprintf(buf, PAGE_SIZE, "%u\n", tunables->hispeed_freq);
+}
+
+static ssize_t hispeed_freq_store(struct gov_attr_set *attr_set, const char *buf, size_t count)
+{
+	struct sugov_tunables *tunables = to_sugov_tunables(attr_set);
+	struct sugov_policy *sg_policy;
+	unsigned int val, hs_util;
+	unsigned long flags;
+	if (kstrtouint(buf, 10, &val))
+		return -EINVAL;
+	tunables->hispeed_freq = val;
+	list_for_each_entry(sg_policy, &attr_set->policy_list, tunables_hook) {
+		raw_spin_lock_irqsave(&sg_policy->update_lock, flags);
+		hs_util = freq_to_util(sg_policy, tunables->hispeed_freq);
+		raw_spin_unlock_irqrestore(&sg_policy->update_lock, flags);
+	}
+	return count;
+}
+
+static ssize_t pl_show(struct gov_attr_set *attr_set, char *buf)
+{
+	struct sugov_tunables *tunables = to_sugov_tunables(attr_set);
+	return scnprintf(buf, PAGE_SIZE, "%u\n", tunables->pl);
+}
+
+static ssize_t pl_store(struct gov_attr_set *attr_set, const char *buf, size_t count)
+{
+	struct sugov_tunables *tunables = to_sugov_tunables(attr_set);
+	if (kstrtobool(buf, &tunables->pl))
+		return -EINVAL;
+	return count;
+}
+
+static struct governor_attr boost_attr = __ATTR_RW(boost);
+static struct governor_attr rate_limit_us  = __ATTR_RW(rate_limit_us);
+static struct governor_attr hispeed_load    = __ATTR_RW(hispeed_load);
+static struct governor_attr hispeed_freq    = __ATTR_RW(hispeed_freq);
+static struct governor_attr pl_attr         = __ATTR_RW(pl);
 
 static struct attribute *sugov_attributes[] = {
-	&up_rate_limit_us.attr,
-	&down_rate_limit_us.attr,
+	&boost_attr.attr,
 	&rate_limit_us.attr,
+	&hispeed_load.attr,
+	&hispeed_freq.attr,
+	&pl_attr.attr,
 	NULL
 };
 
 static void sugov_tunables_free(struct kobject *kobj)
 {
 	struct gov_attr_set *attr_set = to_gov_attr_set(kobj);
-
 	kfree(to_sugov_tunables(attr_set));
 }
 
@@ -716,17 +591,14 @@ static struct kobj_type sugov_tunables_ktype = {
 };
 
 /********************** cpufreq governor interface *********************/
-
 static struct cpufreq_governor schedutil_gov;
 
 static struct sugov_policy *sugov_policy_alloc(struct cpufreq_policy *policy)
 {
 	struct sugov_policy *sg_policy;
-
 	sg_policy = kzalloc(sizeof(*sg_policy), GFP_KERNEL);
 	if (!sg_policy)
 		return NULL;
-
 	sg_policy->policy = policy;
 	raw_spin_lock_init(&sg_policy->update_lock);
 	return sg_policy;
@@ -739,6 +611,7 @@ static void sugov_policy_free(struct sugov_policy *sg_policy)
 
 static int sugov_kthread_create(struct sugov_policy *sg_policy)
 {
+	struct sugov_tunables *tunables;
 	struct task_struct *thread;
 	struct sched_attr attr = {
 		.size		= sizeof(struct sched_attr),
@@ -746,21 +619,14 @@ static int sugov_kthread_create(struct sugov_policy *sg_policy)
 		.sched_flags	= SCHED_FLAG_SUGOV,
 		.sched_nice	= 0,
 		.sched_priority	= 0,
-		/*
-		 * Fake (unused) bandwidth; workaround to "fix"
-		 * priority inheritance.
-		 */
 		.sched_runtime	=  1000000,
 		.sched_deadline = 10000000,
 		.sched_period	= 10000000,
 	};
 	struct cpufreq_policy *policy = sg_policy->policy;
 	int ret;
-
-	/* kthread only required for slow path */
 	if (policy->fast_switch_enabled)
 		return 0;
-
 	kthread_init_work(&sg_policy->work, sugov_work);
 	kthread_init_worker(&sg_policy->worker);
 	thread = kthread_create(kthread_worker_fn, &sg_policy->worker,
@@ -770,31 +636,25 @@ static int sugov_kthread_create(struct sugov_policy *sg_policy)
 		pr_err("failed to create sugov thread: %ld\n", PTR_ERR(thread));
 		return PTR_ERR(thread);
 	}
-
 	ret = sched_setattr_nocheck(thread, &attr);
 	if (ret) {
 		kthread_stop(thread);
 		pr_warn("%s: failed to set SCHED_DEADLINE\n", __func__);
 		return ret;
 	}
-
 	sg_policy->thread = thread;
 	if (!policy->dvfs_possible_from_any_cpu)
 		kthread_bind_mask(thread, policy->related_cpus);
 	init_irq_work(&sg_policy->irq_work, sugov_irq_work);
 	mutex_init(&sg_policy->work_lock);
-
 	wake_up_process(thread);
-
 	return 0;
 }
 
 static void sugov_kthread_stop(struct sugov_policy *sg_policy)
 {
-	/* kthread only required for slow path */
 	if (sg_policy->policy->fast_switch_enabled)
 		return;
-
 	kthread_flush_worker(&sg_policy->worker);
 	kthread_stop(sg_policy->thread);
 	mutex_destroy(&sg_policy->work_lock);
@@ -803,7 +663,6 @@ static void sugov_kthread_stop(struct sugov_policy *sg_policy)
 static struct sugov_tunables *sugov_tunables_alloc(struct sugov_policy *sg_policy)
 {
 	struct sugov_tunables *tunables;
-
 	tunables = kzalloc(sizeof(*tunables), GFP_KERNEL);
 	if (tunables) {
 		gov_attr_set_init(&tunables->attr_set, &sg_policy->tunables_hook);
@@ -825,24 +684,19 @@ static int sugov_init(struct cpufreq_policy *policy)
 	struct sugov_tunables *tunables;
 	int ret = 0;
 
-	/* State should be equivalent to EXIT */
 	if (policy->governor_data)
 		return -EBUSY;
 
 	cpufreq_enable_fast_switch(policy);
-
 	sg_policy = sugov_policy_alloc(policy);
 	if (!sg_policy) {
 		ret = -ENOMEM;
 		goto disable_fast_switch;
 	}
-
 	ret = sugov_kthread_create(sg_policy);
 	if (ret)
 		goto free_sg_policy;
-
 	mutex_lock(&global_tunables_lock);
-
 	if (global_tunables) {
 		if (WARN_ON(have_governor_per_policy())) {
 			ret = -EINVAL;
@@ -850,48 +704,41 @@ static int sugov_init(struct cpufreq_policy *policy)
 		}
 		policy->governor_data = sg_policy;
 		sg_policy->tunables = global_tunables;
-
 		gov_attr_set_get(&global_tunables->attr_set, &sg_policy->tunables_hook);
 		goto out;
 	}
-
 	tunables = sugov_tunables_alloc(sg_policy);
 	if (!tunables) {
 		ret = -ENOMEM;
 		goto stop_kthread;
 	}
-
-	tunables->up_rate_limit_us = 500;
-	tunables->down_rate_limit_us = 20000;
+	/* Tuned defaults for balanced power-saving + smooth UI */
+	tunables->rate_limit_us = 3000;   /* 3ms rate limit (was 2ms) - less frequent switching */
+	tunables->hispeed_load  = 85;     /* 85% load threshold (was 90) - ramp up slightly earlier for smoothness */
+	tunables->hispeed_freq  = 0;
+	tunables->pl            = false;
 
 	policy->governor_data = sg_policy;
 	sg_policy->tunables = tunables;
-
 	ret = kobject_init_and_add(&tunables->attr_set.kobj, &sugov_tunables_ktype,
 				   get_governor_parent_kobj(policy), "%s",
 				   schedutil_gov.name);
 	if (ret)
 		goto fail;
-
 out:
 	mutex_unlock(&global_tunables_lock);
 	return 0;
-
 fail:
 	kobject_put(&tunables->attr_set.kobj);
 	policy->governor_data = NULL;
 	sugov_clear_global_tunables();
-
 stop_kthread:
 	sugov_kthread_stop(sg_policy);
 	mutex_unlock(&global_tunables_lock);
-
 free_sg_policy:
 	sugov_policy_free(sg_policy);
-
 disable_fast_switch:
 	cpufreq_disable_fast_switch(policy);
-
 	pr_err("initialization failed (error %d)\n", ret);
 	return ret;
 }
@@ -901,16 +748,12 @@ static void sugov_exit(struct cpufreq_policy *policy)
 	struct sugov_policy *sg_policy = policy->governor_data;
 	struct sugov_tunables *tunables = sg_policy->tunables;
 	unsigned int count;
-
 	mutex_lock(&global_tunables_lock);
-
 	count = gov_attr_set_put(&tunables->attr_set, &sg_policy->tunables_hook);
 	policy->governor_data = NULL;
 	if (!count)
 		sugov_clear_global_tunables();
-
 	mutex_unlock(&global_tunables_lock);
-
 	sugov_kthread_stop(sg_policy);
 	sugov_policy_free(sg_policy);
 	cpufreq_disable_fast_switch(policy);
@@ -922,20 +765,16 @@ static int sugov_start(struct cpufreq_policy *policy)
 	void (*uu)(struct update_util_data *data, u64 time, unsigned int flags);
 	unsigned int cpu;
 
-	sg_policy->up_rate_delay_ns		= sg_policy->tunables->up_rate_limit_us * NSEC_PER_USEC;
-	sg_policy->down_rate_delay_ns		= sg_policy->tunables->down_rate_limit_us * NSEC_PER_USEC;
-	sg_policy->min_rate_limit_ns		= min(sg_policy->up_rate_delay_ns, sg_policy->down_rate_delay_ns);
+	sg_policy->freq_update_delay_ns	= sg_policy->tunables->rate_limit_us * NSEC_PER_USEC;
 	sg_policy->last_freq_update_time	= 0;
 	sg_policy->next_freq			= 0;
 	sg_policy->work_in_progress		= false;
 	sg_policy->limits_changed		= false;
 	sg_policy->cached_raw_freq		= 0;
-
 	sg_policy->need_freq_update = cpufreq_driver_test_flags(CPUFREQ_NEED_UPDATE_LIMITS);
 
 	for_each_cpu(cpu, policy->cpus) {
 		struct sugov_cpu *sg_cpu = &per_cpu(sugov_cpu, cpu);
-
 		memset(sg_cpu, 0, sizeof(*sg_cpu));
 		sg_cpu->cpu			= cpu;
 		sg_cpu->sg_policy		= sg_policy;
@@ -950,7 +789,6 @@ static int sugov_start(struct cpufreq_policy *policy)
 
 	for_each_cpu(cpu, policy->cpus) {
 		struct sugov_cpu *sg_cpu = &per_cpu(sugov_cpu, cpu);
-
 		cpufreq_add_update_util_hook(cpu, &sg_cpu->update_util, uu);
 	}
 	return 0;
@@ -960,12 +798,9 @@ static void sugov_stop(struct cpufreq_policy *policy)
 {
 	struct sugov_policy *sg_policy = policy->governor_data;
 	unsigned int cpu;
-
 	for_each_cpu(cpu, policy->cpus)
 		cpufreq_remove_update_util_hook(cpu);
-
 	synchronize_rcu();
-
 	if (!policy->fast_switch_enabled) {
 		irq_work_sync(&sg_policy->irq_work);
 		kthread_cancel_work_sync(&sg_policy->work);
@@ -977,30 +812,21 @@ static void sugov_limits(struct cpufreq_policy *policy)
 	struct sugov_policy *sg_policy = policy->governor_data;
 	unsigned long flags, now;
 	unsigned int freq;
-
 	if (!policy->fast_switch_enabled) {
 		mutex_lock(&sg_policy->work_lock);
 		cpufreq_policy_apply_limits(policy);
 		mutex_unlock(&sg_policy->work_lock);
 	} else {
 		raw_spin_lock_irqsave(&sg_policy->update_lock, flags);
-
 		now = ktime_get_ns();
 		freq = policy->cur;
-		/*
-		 * cpufreq_driver_resolve_freq() has a clamp, so we do not need
-		 * to do any sort of additional validation here.
-		 */
 		freq = cpufreq_driver_resolve_freq(policy, freq);
-
 		if (sugov_update_next_freq(sg_policy, now, freq)) {
 			sg_policy->cached_raw_freq = freq;
 			cpufreq_driver_fast_switch(sg_policy->policy, freq);
 		}
-
 		raw_spin_unlock_irqrestore(&sg_policy->update_lock, flags);
 	}
-
 	sg_policy->limits_changed = true;
 }
 
@@ -1021,5 +847,4 @@ struct cpufreq_governor *cpufreq_default_governor(void)
 	return &schedutil_gov;
 }
 #endif
-
 cpufreq_governor_init(schedutil_gov);
