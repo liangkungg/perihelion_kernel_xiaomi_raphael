@@ -120,8 +120,8 @@ jobs:
             CC="ccache clang" LLVM=1 LLVM_IAS=1 \
             CROSS_COMPILE=aarch64-linux-gnu- \
             CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
-            Image.gz-dtb dtbo.img 2>&1 | tee "out/logs/${{ matrix.branch }}-${{ matrix.defconfig }}.log"
-          sha256sum "$OUT/arch/arm64/boot/Image.gz-dtb" "$OUT/arch/arm64/boot/dtbo.img" | tee -a out/logs/build-info.txt
+            Image.gz dtbo.img 2>&1 | tee "out/logs/${{ matrix.branch }}-${{ matrix.defconfig }}.log"
+          sha256sum "$OUT/arch/arm64/boot/Image.gz" "$OUT/arch/arm64/boot/dtbo.img" | tee -a out/logs/build-info.txt
           ccache -s | tee -a out/logs/build-info.txt
 
       - name: Package flashable AnyKernel3 ZIP
@@ -201,7 +201,7 @@ jobs:
 
           printf 'Release : %s\nCommit  : %s\n' "$RELEASE_NAME" "$SHORT_SHA" > "$AK3/version"
 
-          cp "$OUT/arch/arm64/boot/Image.gz-dtb" "$AK3/Image.gz-dtb"
+          cp "$OUT/arch/arm64/boot/Image.gz" "$AK3/Image.gz"
           cp "$OUT/arch/arm64/boot/dtbo.img" "$AK3/dtbo.img"
 
           mkdir -p out/zips
